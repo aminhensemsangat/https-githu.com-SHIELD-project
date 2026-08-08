@@ -1,0 +1,203 @@
+import time
+import board
+import pwmio
+import busio
+import digitalio
+import adafruit_ssd1306
+from huskylens_lib import HuskyLensLibrary
+
+# --- Import Library WiFi & Requests untuk Telegram ---
+import wifi
+import socketpool
+import ssl
+import adafruit_requests
+
+# ==============================================================================
+# 1. TETAPAN WIFI & TELEGRAM BOT
+# ==============================================================================
+WIFI_SSID = "wifi_kelas-013"
+WIFI_PASSWORD = "imtiazd@013"
+BOT_TOKEN = "8866440832:AAE45TXIs-jWmAROE_g7sdK2FO5O7LrSmgo"
+CHAT_ID = "7475772308"
+
+def connect_wifi():
+    if not wifi.radio.ipv4_address:
+        print("Connecting to WiFi...")
+        try:
+            wifi.radio.connect(WIFI_SSID, WIFI_PASSWORD)
+            print("Connected to WiFi! IP:", wifi.radio.ipv4_address)
+        except Exception as e:
+            print("WiFi Connection Failed:", e)
+
+connect_wifi()
+
+pool = socketpool.SocketPool(wifi.radio)
+requests = adafruit_requests.Session(pool, ssl.create_default_context())
+
+def send_telegram(message):
+    connect_wifi()
+    if not wifi.radio.ipv4_address:
+        print("Telegram skipped: No WiFi connection.")
+        return
+
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": CHAT_ID,
+        "text": message
+    }
+    try:
+        response = requests.post(url, json=payload)
+        response.close()
+        print("Telegram Notification Sent!")
+    except Exception as e:
+        print("Failed to send Telegram message:", e)
+
+# ==============================================================================
+# 2. HARDWARE SETUP
+# ==============================================================================
+# I2C0 Bus (Dikongsi oleh OLED & Light Sensor OPT4048)
+i2c = busio.I2C(board.GP5, board.GP4)
+
+# Setup OLED Display
+oled = adafruit_ssd1306.SSD1306_I2C(128, 32, i2c) 
+
+# Setup Light Sensor OPT4048 (Ikut Kad)
+light_sensor = None
+MAX_LUX = 1000
+
+try:
+    from adafruit_opt4048 import OPT4048, Mode
+    light_sensor = OPT4048(i2c)
+    light_sensor.mode = Mode.CONTINUOUS
+    print("Light sensor OPT4048 initialized successfully.")
+except Exception as e:
+    print("WARNING: Light Sensor setup failed ->", e)
+
+# HuskyLens AI Camera on I2C1
+hl = HuskyLensLibrary('I2C', SCL=board.GP27, SDA=board.GP26)
+hl.algorithm("ALGORITHM_OBJECT_CLASSIFICATION") 
+
+# External Ignition Relay (GP9)
+relay = digitalio.DigitalInOut(board.GP9)
+relay.direction = digitalio.Direction.OUTPUT
+relay.value = False  # Default State: OPEN / Cutoff Ignition
+
+# Built-in USB Light Relay (GP22) - Ikut Kad
+usb_light_relay = digitalio.DigitalInOut(board.GP22)
+usb_light_relay.direction = digitalio.Direction.OUTPUT
+usb_light_relay.value = False  # Default: Light OFF
+
+# Status LEDs
+red_led = digitalio.DigitalInOut(board.GP14)
+red_led.direction = digitalio.Direction.OUTPUT
+
+green_led = digitalio.DigitalInOut(board.GP15)
+green_led.direction = digitalio.Direction.OUTPUT
+
+def set_leds(red, green):
+    red_led.value = red
+    green_led.value = green
+
+print("System Initialized...")
+last_sent_id = None
+set_leds(False, False)
+
+# ==============================================================================
+# 3. MAIN LOOP
+# ==============================================================================
+while True:
+    try:
+        # --- FEATURE 1: AUTOMATIC USB LIGHT SENSING ---
+        if light_sensor is not None:
+            try:
+                # Baca data RGB & LUX dari sensor
+                R, G, B, LUX = light_sensor.rgb
+                brightness_percent = min((LUX / MAX_LUX) * 100, 100)
+                print(f"LUX: {LUX:.1f} | Brightness: {brightness_percent:.1f}%")
+                
+                # Jika kecerahan bawah 20% (Gelap), hidupkan Relay USB (Lampu ON)
+                if brightness_percent < 20:
+                    usb_light_relay.value = True   
+                else:
+                    usb_light_relay.value = False
+            except Exception as e:
+                    print("Light sensor reading error:", e) # --- FEATURE 2: HUSKYLENS AI DETECTION ---
+        results = hl.learnedBlocks()
+        
+        if results:
+            all_id = list(set([result.ID for result in results]))
+            all_id.sort()
+            first_id = all_id[0]
+            
+            if first_id != last_sent_id:
+                # --- ID 1: UNRECOGNIZABLE ---
+                if first_id == 1:
+                    relay.value = False
+                    set_leds(red=True, green=False)
+                    oled.fill(0)
+                    oled.text("Unrecognizable", 0, 20, 1)
+                    oled.show()
+                    send_telegram("🚨 S.H.I.E.L.D. ALERT!\n\nStatus: Unrecognizable\nAmaran: Pengecaman muka gagal! Penunggang tidak berdaftar.")
+                        
+                # --- ID 2: MISSING HELMET ---
+                elif first_id == 2:
+                    relay.value = False
+                    set_leds(red=True, green=False)
+                    oled.fill(0)
+                    oled.text("Missing Helmet", 0, 20, 1)
+                    oled.show()                 
+                    send_telegram("⚠️ S.H.I.E.L.D. ALERT!\n\nStatus: Missing Helmet\nAmaran: Topi keledar tidak dikesan!")
+
+                # --- ID 3: BUCKLE STRAP ---
+                elif first_id == 3:
+                    relay.value = False
+                    set_leds(red=True, green=False)
+                    oled.fill(0)
+                    oled.text("Buckle Strap", 0, 20, 1)
+                    oled.show()                  
+                    send_telegram("⚠️ S.H.I.E.L.D. ALERT!\n\nStatus: Buckle Strap\nAmaran: Helmet dipakai tetapi tali keledar belum diikat!")
+                    
+                # --- ID 4: RIDE SAFELY ---
+                elif first_id == 4:
+                    relay.value = True
+                    set_leds(red=False, green=True)
+                    oled.fill(0)
+                    oled.text("Ride safely", 0, 20, 1)
+                    oled.show()
+                    send_telegram("✅ S.H.I.E.L.D. STATUS\n\nStatus: Ride safely\nSyarat Dipenuhi: Topi keledar dipakai & tali diikat. Enjin dinyahkunci!")
+#               dualrider no helmet     
+                elif first_id == 5:
+                    relay.value = False
+                    set_leds(red=True, green=False)
+                    oled.fill(0)
+                    oled.text("helmet undetected on second rider", 0, 20, 1)
+                    oled.show()
+                    send_telegram("⚠️ S.H.I.E.L.D. ALERT!\n\nStatus: Helmet Undetected\nAmaran: Topi keledar pada penunggang/penumpang tidak dideteksi!")
+                    
+                elif first_id == 6:
+                    relay.value = True
+                    set_leds(red=False, green=True)
+                    oled.fill(0)
+                    oled.text("Helmet detected on both riders", 0, 20, 1)
+                    oled.show()
+                    send_telegram("✅ S.H.I.E.L.D. STATUS\n\nStatus: Helmet detected\nSyarat Dipenuhi: Kedua-dua penunggang memakai helmet")
+
+                else:
+                    relay.value = False
+
+                last_sent_id = first_id
+                time.sleep(2)
+                
+        else:
+            if last_sent_id is not None:
+                relay.value = False
+                set_leds(red=False, green=False)
+                oled.fill(0)
+                oled.text("Scanning...", 0, 20, 1)
+                oled.show()
+                last_sent_id = None
+                
+    except Exception as e:
+        print("An error occurred:", e)
+        
+    time.sleep(0.2)
